@@ -50,3 +50,8 @@ dist
 .agents/skills/.local/
 .github/skills/.local/
 .antigravity/
+
+# Throwaway Code OSS dev profiles created by the launch skill
+.v[0-9]*/
+# Local agent validation evidence
+.agent-validation/
