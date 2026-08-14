@@ -6,12 +6,13 @@
 import { CancellationToken } from '../../../../../../base/common/cancellation.js';
 import { Iterable } from '../../../../../../base/common/iterator.js';
 import { ResourceSet } from '../../../../../../base/common/map.js';
-import { basename, isEqualOrParent } from '../../../../../../base/common/resources.js';
+import { basename, isEqual, isEqualOrParent } from '../../../../../../base/common/resources.js';
 import { URI } from '../../../../../../base/common/uri.js';
 import { CustomizationEnablementKind, type AgentCustomization, CustomizationType, type URI as ProtocolURI } from '../../../../../../platform/agentHost/common/state/protocol/state.js';
 import { parseRemoteAgentHostHarness } from '../../../../../../platform/agentHost/common/agentHostSessionType.js';
 import { customizationId, type ClientPluginCustomization } from '../../../../../../platform/agentHost/common/state/sessionState.js';
 import { withCustomizationEnablement } from '../../../../../../platform/agentHost/common/customizationEnablement.js';
+import { ConfigurationTarget } from '../../../../../../platform/configuration/common/configuration.js';
 import { ExtensionIdentifier } from '../../../../../../platform/extensions/common/extensions.js';
 import { IMcpServerConfiguration, McpServerType } from '../../../../../../platform/mcp/common/mcpPlatformTypes.js';
 import { AICustomizationSource, AICustomizationSources } from '../../../common/aiCustomizationWorkspaceService.js';
@@ -280,20 +281,6 @@ async function resolveConfigurationForSync(
 }
 
 /**
- * Whether folder-root `.mcp.json` servers from *every* workspace folder should
- * be seeded into a session's synced customizations, rather than only the
- * primary (working-directory) folder's — which the SDK already auto-discovers.
- *
- * True only for the local Copilot Agent Host harness with multiple working
- * directories and the multi-root setting enabled.
- */
-export function shouldSyncWorkspaceDotMcp(sessionType: string, roots: readonly URI[], multiRootSettingEnabled: boolean): boolean {
-	return sessionType === AGENT_HOST_COPILOT_CLI_SESSION_TYPE
-		&& roots.length > 1
-		&& multiRootSettingEnabled;
-}
-
-/**
  * Enumerates MCP servers configured directly in VS Code — i.e. those that
  * are not contributed by an agent plugin — so they can be bundled into the
  * synthetic synced plugin. Plugin-sourced servers are excluded because they
@@ -308,16 +295,8 @@ export function shouldSyncWorkspaceDotMcp(sessionType: string, roots: readonly U
  * interaction. For Copilot CLI agent-host sessions, the Copilot Chat
  * extension's GitHub MCP provider is excluded because the SDK supplies its own
  * built-in GitHub server.
- *
- * When {@link includeWorkspaceDotMcp} is `true` (multi-root Copilot Agent Host
- * gate), folder-root `.mcp.json` servers are additionally synced so servers
- * from non-primary workspace folders reach the session — the agent host only
- * auto-discovers the primary (working-directory) folder's `.mcp.json`, and
- * relies on the SDK to de-duplicate the primary against the synced set. These
- * are passed as-is: `.mcp.json` supports no `${...}` variables and already
- * carries an explicit absolute `cwd`.
  */
-export async function collectNonPluginMcpServers(mcpService: IMcpService, configurationResolverService: IConfigurationResolverService, sessionType: string, includeWorkspaceDotMcp: boolean): Promise<ISyncableMcpServer[]> {
+export async function collectNonPluginMcpServers(mcpService: IMcpService, configurationResolverService: IConfigurationResolverService, sessionType: string, roots: readonly URI[]): Promise<ISyncableMcpServer[]> {
 	const result: ISyncableMcpServer[] = [];
 	for (const server of mcpService.servers.get()) {
 		if (server.collection.id.startsWith(MCP_PLUGIN_COLLECTION_ID_PREFIX)) {
@@ -330,6 +309,15 @@ export async function collectNonPluginMcpServers(mcpService: IMcpService, config
 			continue;
 		}
 		const collection = definitions.collection;
+		if (definition.defaultCwd && !roots.some(root => isEqual(root, definition.defaultCwd))) {
+			continue;
+		}
+		if (!definition.defaultCwd
+			&& collection?.configTarget === ConfigurationTarget.WORKSPACE_FOLDER
+			&& definition.roots?.length
+			&& !definition.roots.some(serverRoot => roots.some(root => isEqual(root, serverRoot)))) {
+			continue;
+		}
 		if (hasBuiltInGitHubMcpServer(sessionType)
 			&& collection?.id === COPILOT_CHAT_GITHUB_MCP_COLLECTION_ID
 			&& collection.source instanceof ExtensionIdentifier
@@ -347,21 +335,14 @@ export async function collectNonPluginMcpServers(mcpService: IMcpService, config
 					continue;
 				}
 				configuration = resolved;
-			} else if (includeWorkspaceDotMcp && McpCollectionDefinition.isWorkspaceDotMcpJson(collection)) {
-				// Folder-root `.mcp.json`: pass as-is (no variables to resolve; cwd is absolute).
-				// Intentional tradeoff: servers are keyed by name in the flat synced bundle
-				// (`SyncedCustomizationBundler`), so two folders defining the same server name
-				// collide and the last one wins. Accepted — matches the existing behavior for
-				// same-named `.vscode/mcp.json` servers across folders.
 			} else {
-				// `.cursor/mcp.json`, the `.code-workspace` workspace-level config,
-				// or the gate is off — leave discovery to the agent host.
 				continue;
 			}
 		}
 		result.push({
 			name: server.definition.label,
 			configuration,
+			...(definition.defaultCwd && { defaultCwd: definition.defaultCwd }),
 			enablement: withCustomizationEnablement(undefined, CustomizationEnablementKind.Global, {
 				kind: CustomizationEnablementKind.Global,
 				enabled: mcpService.enablementModel.readProfileEnabled(server.definition.id),
@@ -389,8 +370,8 @@ export async function resolveCustomizationRefs(
 	configurationResolverService: IConfigurationResolverService,
 	bundler: SyncedCustomizationBundler,
 	sessionType: string,
-	includeWorkspaceDotMcp: boolean,
 	options: ILocalCustomizationSyncOptions | undefined,
+	roots: readonly URI[] = [],
 ): Promise<ClientPluginCustomization[]> {
 	const enumerated = await enumerateLocalCustomizationsForHarness(promptsService, syncProvider, sessionType, CancellationToken.None, options);
 	const enabled = enumerated.filter(e => !e.disabled);
@@ -461,7 +442,7 @@ export async function resolveCustomizationRefs(
 	}
 
 	const refs: Promise<ClientPluginCustomization | undefined>[] = [...pluginRefs.values()];
-	const mcpServers = await collectNonPluginMcpServers(mcpService, configurationResolverService, sessionType, includeWorkspaceDotMcp);
+	const mcpServers = await collectNonPluginMcpServers(mcpService, configurationResolverService, sessionType, roots);
 	if (looseFiles.length > 0 || mcpServers.length > 0) {
 		refs.push(bundler.bundle(looseFiles, mcpServers).then(r => r?.ref));
 	}

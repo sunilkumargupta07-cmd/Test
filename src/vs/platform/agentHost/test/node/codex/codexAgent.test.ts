@@ -35,6 +35,7 @@ interface ICodexConversationResolverHarness {
 interface ICodexMcpControllerSession {
 	readonly sessionId: string;
 	readonly sessionUri: URI;
+	readonly configurationResource: URI;
 	readonly clientCustomizations: CodexClientCustomizationStore;
 	mcpController: McpCustomizationController | undefined;
 }
@@ -47,7 +48,9 @@ interface ICodexMcpControllerHarness {
 	readonly _customizationEnablementService: {
 		resolve(session: string, target: ICustomizationEnablementTarget): CustomizationEnablementResolution;
 	};
-	readonly _fire: (...args: readonly unknown[]) => void;
+	readonly _emitMcpCustomizationAction: (...args: readonly unknown[]) => void;
+	readonly _preferredMcpPublisher: (configurationResource: URI) => ICodexMcpControllerSession | undefined;
+	readonly _switchMcpPublisher: (session: ICodexMcpControllerSession) => void;
 }
 
 function resolveConversationSession(harness: ICodexConversationResolverHarness, address: URI, context?: URI | IAgentChatContext): URI | undefined {
@@ -124,6 +127,7 @@ suite('CodexAgent', () => {
 		const session: ICodexMcpControllerSession = {
 			sessionId: 'session-1',
 			sessionUri: AgentSession.uri('codex', 'session-1'),
+			configurationResource: AgentSession.uri('codex', 'session-1'),
 			clientCustomizations: customizations,
 			mcpController: undefined,
 		};
@@ -143,7 +147,9 @@ suite('CodexAgent', () => {
 					workingDirectory: { kind: 'workspaceless' },
 				}),
 			},
-			_fire: () => { },
+			_emitMcpCustomizationAction: () => { },
+			_preferredMcpPublisher: () => session,
+			_switchMcpPublisher: () => { },
 		};
 		const controller = getOrCreateMcpController(harness, session);
 		const plugin = {

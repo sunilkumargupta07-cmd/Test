@@ -50,6 +50,7 @@ import { IActiveClient, IAgent, IAgentChatContext, IAgentChatDataChange, IAgentC
 import { AgentHostClaudeMultiRootEnabledConfigKey } from '../../common/agentHostSchema.js';
 import { AgentHostConfigKey } from '../../common/agentHostCustomizationConfig.js';
 import { AgentFeedbackAttachmentDisplayKind } from '../../common/meta/agentFeedbackAttachments.js';
+import { toClientPluginMcpDefaultCwdsMeta } from '../../common/meta/clientPluginCustomizationMeta.js';
 import { ActionType } from '../../common/state/sessionActions.js';
 import { CustomizationLoadStatus, CustomizationType, MessageAttachmentKind, MessageKind, ResponsePartKind, ChatInputResponseKind, SessionStatus, ToolResultContentType, buildChatUri, buildDefaultChatUri, buildSubagentChatUri, buildSubagentSessionUri, customizationId, isDefaultChatUri, parseChatUri, parseDefaultChatUri, parseRequiredSessionUriFromChatUri, type ClientPluginCustomization, type Customization, type PluginCustomization } from '../../common/state/sessionState.js';
 import { McpServerStatus as McpCustomizationServerStatus, type ChildCustomization, type CustomizationEnablement, type McpServerCustomization } from '../../common/state/protocol/channels-session/state.js';
@@ -8143,6 +8144,51 @@ suite('ClaudeAgent — Phase 11 customizations', () => {
 		});
 
 		assert.deepStrictEqual(pm.syncCalls, []);
+	});
+
+	test('disabled bundled MCP children are excluded from initial SDK startup', async () => {
+		const pm = new FakeAgentPluginManager();
+		const { agent, sdk, fileService } = buildCtxWith(pm);
+		await agent.authenticate(GITHUB_COPILOT_PROTECTED_RESOURCE.resource, 'tok');
+		const pluginUri = 'https://bundle';
+		const pluginDir = URI.file('/p/bundle');
+		await fileService.createFolder(URI.joinPath(pluginDir, '.claude-plugin'));
+		await fileService.writeFile(
+			URI.joinPath(pluginDir, '.claude-plugin', 'plugin.json'),
+			VSBuffer.fromString(JSON.stringify({ name: 'bundle' })),
+		);
+		await fileService.writeFile(
+			URI.joinPath(pluginDir, '.mcp.json'),
+			VSBuffer.fromString(JSON.stringify({
+				enabled: { type: 'http', url: 'https://enabled.example.com/mcp' },
+				disabled: { type: 'http', url: 'https://disabled.example.com/mcp' },
+			})),
+		);
+		const synced = makeSyncedRef(pluginUri, pluginDir.fsPath);
+		const mcpDefaultCwds = toClientPluginMcpDefaultCwdsMeta({ enabled: null, disabled: null });
+		pm.syncResult = [{
+			...synced,
+			customization: { ...synced.customization, _meta: mcpDefaultCwds },
+		}];
+		const created = await createSession(agent, {
+			workingDirectories: [URI.file('/work')],
+			activeClient: {
+				clientId: 'client-1',
+				tools: [],
+				customizations: [{
+					...makeClientCustomization(pluginUri, 'Bundle'),
+					_meta: mcpDefaultCwds,
+					childEnablement: {
+						disabled: [{ kind: CustomizationEnablementKind.Global, enabled: false }],
+					},
+				}],
+			},
+		});
+
+		sdk.nextQueryMessages = [makeSystemInitMessage(created.sdkSessionId), makeResultSuccess(created.sdkSessionId)];
+		await agent.chats.sendMessage(defaultChatUri(created.session), 'first', undefined, undefined, 'turn-1', undefined, undefined, chatContext(defaultChatUri(created.session)));
+
+		assert.deepStrictEqual(Object.keys(sdk.capturedStartupOptions[0].mcpServers ?? {}).sort(), ['enabled']);
 	});
 
 	test('session MCP enablement persists across materialization and customization refreshes', async () => {
