@@ -2226,6 +2226,18 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
 		);
 
 		const startedClientToolCalls = new Set<string>();
+		/**
+		 * Execution signature of the running client tool call per call key, armed
+		 * synchronously at execution start: `startedClientToolCalls` only arms
+		 * after an await, so two quick readies both pass it. Ignores approval
+		 * metadata so a repeated ready is a duplicate, not a superseding request.
+		 */
+		const inFlightClientToolCalls = new Map<string, string>();
+		const executionSignature = (request: SessionToolClientExecutionRequest): string => {
+			const toolCall = request.toolCall;
+			const toolInput = toolCall.status === ToolCallStatus.Streaming ? undefined : toolCall.toolInput;
+			return JSON.stringify([toolCall.toolName, toolInput ?? null]);
+		};
 		const clientToolExecutions = new Map<string, { readonly source: CancellationTokenSource; readonly retain: IDisposable; activeAttempts: number }>();
 		const releaseClientToolExecution = (key: string, execution: { readonly source: CancellationTokenSource; readonly retain: IDisposable; activeAttempts: number }) => {
 			if (clientToolExecutions.get(key) !== execution) {
@@ -2320,7 +2332,7 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
 						unobservedTimer.clear();
 						return;
 					}
-					if (startedClientToolCalls.has(key)) {
+					if (startedClientToolCalls.has(key) || inFlightClientToolCalls.get(key) === executionSignature(request)) {
 						startedRequest = request;
 						unobservedTimer.clear();
 						return;
@@ -2343,6 +2355,8 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
 					}
 					const execute = (contextSessionResource: URI | undefined) => {
 						startedRequest = request;
+						const inFlightSignature = executionSignature(request);
+						inFlightClientToolCalls.set(key, inFlightSignature);
 						unobservedTimer.clear();
 						const requestGeneration = generation;
 						execution.activeAttempts++;
@@ -2358,6 +2372,10 @@ export class AgentHostSessionHandler extends Disposable implements IChatSessionC
 								}
 							},
 						).finally(() => {
+							// Only clear our own entry; a superseding attempt may already have replaced it.
+							if (inFlightClientToolCalls.get(key) === inFlightSignature) {
+								inFlightClientToolCalls.delete(key);
+							}
 							execution.activeAttempts--;
 							const invocation = this._clientToolInvocations.get(key);
 							if (execution.activeAttempts === 0 && invocation && IChatToolInvocation.isComplete(invocation)) {
