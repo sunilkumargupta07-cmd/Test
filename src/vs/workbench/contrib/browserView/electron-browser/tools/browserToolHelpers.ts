@@ -180,6 +180,7 @@ export function invokeFunctionResultToToolResult(result: IInvokeFunctionResult, 
 	content.push({ kind: 'text', value: result.summary });
 	return {
 		content,
+		...(result.error ? { toolResultError: result.error } : {}),
 		...(code ? {
 			toolResultDetails: {
 				input: code,
