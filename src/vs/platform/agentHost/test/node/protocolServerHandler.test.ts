@@ -187,8 +187,12 @@ class MockAgentService implements IAgentService {
 		this._stateManager.removeChat(session.toString(), chat.toString());
 	}
 	async listSessions(): Promise<IAgentSessionMetadata[]> { return this.listedSessions; }
+	subscribeGate: Promise<void> | undefined;
 	async subscribe(resource: URI, _clientId: string): Promise<IStateSnapshot> {
 		await this.subscribeBarrier?.p;
+		if (this.subscribeGate) {
+			await this.subscribeGate;
+		}
 		const snapshot = this._stateManager.getSnapshot(resource.toString());
 		if (!snapshot) {
 			throw new Error(`Cannot subscribe to unknown resource: ${resource.toString()}`);
@@ -591,6 +595,32 @@ suite('ProtocolServerHandler', () => {
 		assert.ok(resp, 'should have sent response');
 		const result = (resp as unknown as { result: { snapshot: IStateSnapshot } }).result;
 		assert.strictEqual(result.snapshot.resource.toString(), sessionUri.toString());
+	});
+
+	test('an action dispatched while subscribe is still resolving is still echoed', async () => {
+		stateManager.createSession(makeSessionSummary());
+		stateManager.dispatchServerAction(sessionUri, { type: ActionType.SessionReady, });
+
+		const transport = connectClient('client-1');
+		transport.sent.length = 0;
+
+		// Dispatch lands while the subscribe snapshot is still resolving.
+		let openGate: () => void;
+		agentService.subscribeGate = new Promise<void>(resolve => { openGate = () => resolve(); });
+		transport.simulateMessage(request(1, 'subscribe', { channel: defaultChatUri }));
+		transport.simulateMessage(notification('dispatchAction', {
+			channel: defaultChatUri,
+			clientSeq: 1,
+			action: { type: ActionType.ChatTurnStarted, turnId: 'turn-1', startedAt: '2025-01-01T00:00:00.000Z', message: { text: 'hi', origin: { kind: MessageKind.User } } },
+		}));
+		openGate!();
+		await new Promise(resolve => setTimeout(resolve, 0));
+
+		const echoed = transport.sent
+			.map(m => (m as { params?: { action?: { type?: string; turnId?: string } } }).params?.action)
+			.filter(a => a?.type === ActionType.ChatTurnStarted)
+			.map(a => a?.turnId);
+		assert.deepStrictEqual(echoed, ['turn-1'], 'the dispatched turnStarted must be echoed back to its originating client');
 	});
 
 	test('client action is dispatched and echoed', () => {
