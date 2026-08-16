@@ -15,7 +15,7 @@ import { IContextKeyService } from '../../../../../platform/contextkey/common/co
 import { MockContextKeyService } from '../../../../../platform/keybinding/test/common/mockKeybindingService.js';
 import { TestInstantiationService } from '../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
 import { ILogService, NullLogService } from '../../../../../platform/log/common/log.js';
-import { COPILOT_FORCE_REMOTE_SETTINGS_REFRESH_KEY } from '../../../../../platform/policy/common/copilotManagedSettings.js';
+import { COPILOT_FORCE_REMOTE_SETTINGS_REFRESH_KEY, IFileManagedSettingsService, INativeManagedSettingsService, ManagedSettingsData } from '../../../../../platform/policy/common/copilotManagedSettings.js';
 import { IProductService } from '../../../../../platform/product/common/productService.js';
 import { IRequestService } from '../../../../../platform/request/common/request.js';
 import { InMemoryStorageService, IStorageService } from '../../../../../platform/storage/common/storage.js';
@@ -145,6 +145,25 @@ suite('DefaultAccountProvider managed settings', () => {
 		});
 	});
 
+	test('failed forced refresh blocks without falling back to cached managed settings', async () => {
+		const requestService = new TestRequestService(async () => {
+			throw new Error('managed settings unavailable');
+		});
+		const provider = await createProvider(requestService);
+
+		const result = await provider['getManagedSettings'](sessions, createCachedPolicy(true));
+
+		assert.deepStrictEqual({
+			status: provider.managedSettingsFetchStatus,
+			refreshState: provider.managedSettingsRefreshState,
+			data: result.data,
+		}, {
+			status: 'no-response',
+			refreshState: 'blocked',
+			data: { managedSettings: undefined },
+		});
+	});
+
 	test('transient failure does not clear an update-required state', async () => {
 		let requestCount = 0;
 		const requestService = new TestRequestService(async () => {
@@ -201,7 +220,19 @@ suite('DefaultAccountProvider managed settings', () => {
 		});
 	});
 
-	async function createProvider(requestService: TestRequestService): Promise<DefaultAccountProvider> {
+	test('startup refresh gate clears when no managed settings fetch can run', async () => {
+		const requestService = new TestRequestService(async options => {
+			if (options.url?.endsWith('/copilot_internal/user')) {
+				return jsonResponse({ chat_enabled: false });
+			}
+			throw new Error(`Unexpected request: ${options.url}`);
+		});
+		const provider = await createProvider(requestService, { [COPILOT_FORCE_REMOTE_SETTINGS_REFRESH_KEY]: true });
+
+		assert.deepStrictEqual(provider.managedSettingsRefreshState, 'inactive');
+	});
+
+	async function createProvider(requestService: TestRequestService, nativeManagedSettings: ManagedSettingsData = {}): Promise<DefaultAccountProvider> {
 		const instantiationService = disposables.add(new TestInstantiationService());
 		instantiationService.stub(IConfigurationService, new TestConfigurationService());
 		instantiationService.stub(IAuthenticationService, {
@@ -238,6 +269,14 @@ suite('DefaultAccountProvider managed settings', () => {
 			onDidChangeFocus: Event.None,
 		});
 		instantiationService.stub(ICommandService, {});
+		instantiationService.stub(INativeManagedSettingsService, {
+			managedSettings: nativeManagedSettings,
+			initialize: async () => nativeManagedSettings,
+		});
+		instantiationService.stub(IFileManagedSettingsService, {
+			managedSettings: {},
+			initialize: async () => ({}),
+		});
 
 		const provider = disposables.add(instantiationService.createInstance(DefaultAccountProvider, {
 			preferredExtensions: [],

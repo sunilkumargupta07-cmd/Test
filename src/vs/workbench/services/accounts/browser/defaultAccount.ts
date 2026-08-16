@@ -20,10 +20,11 @@ import { Action2, registerAction2 } from '../../../../platform/actions/common/ac
 import { ICommandService } from '../../../../platform/commands/common/commands.js';
 import { IConfigurationService } from '../../../../platform/configuration/common/configuration.js';
 import { IContextKey, IContextKeyService, RawContextKey } from '../../../../platform/contextkey/common/contextkey.js';
-import { IDefaultAccountProvider, IDefaultAccountService, IManagedSettingsCompatibilityError, MANAGED_SETTINGS_UPDATE_REQUIRED_ERROR_CODE, ManagedSettingsFetchStatus } from '../../../../platform/defaultAccount/common/defaultAccount.js';
+import { IDefaultAccountProvider, IDefaultAccountService, IManagedSettingsCompatibilityError, MANAGED_SETTINGS_UPDATE_REQUIRED_ERROR_CODE, ManagedSettingsFetchStatus, ManagedSettingsRefreshState } from '../../../../platform/defaultAccount/common/defaultAccount.js';
 import { IInstantiationService, ServicesAccessor } from '../../../../platform/instantiation/common/instantiation.js';
 import { ILogService } from '../../../../platform/log/common/log.js';
 import { IProductService } from '../../../../platform/product/common/productService.js';
+import { IFileManagedSettingsService, INativeManagedSettingsService, shouldForceRemoteSettingsRefresh } from '../../../../platform/policy/common/copilotManagedSettings.js';
 import { asJson, asText, IRequestService, isClientError, isSuccess, readHeader, retryAfterFromHeaders } from '../../../../platform/request/common/request.js';
 import { IStorageService, StorageScope, StorageTarget } from '../../../../platform/storage/common/storage.js';
 import { ITelemetryService } from '../../../../platform/telemetry/common/telemetry.js';
@@ -126,6 +127,7 @@ export class DefaultAccountService extends Disposable implements IDefaultAccount
 	get managedSettingsFetchedAt(): number | null { return this.defaultAccountProvider?.managedSettingsFetchedAt ?? null; }
 	get managedSettingsRawResponse(): unknown { return this.defaultAccountProvider?.managedSettingsRawResponse ?? null; }
 	get managedSettingsCompatibilityError(): IManagedSettingsCompatibilityError | null { return this.defaultAccountProvider?.managedSettingsCompatibilityError ?? null; }
+	get managedSettingsRefreshState(): ManagedSettingsRefreshState { return this.defaultAccountProvider?.managedSettingsRefreshState ?? 'inactive'; }
 
 	private readonly initBarrier = new Barrier();
 
@@ -140,6 +142,8 @@ export class DefaultAccountService extends Disposable implements IDefaultAccount
 
 	private readonly _onDidChangeManagedSettingsCompatibilityError = this._register(new Emitter<IManagedSettingsCompatibilityError | null>());
 	readonly onDidChangeManagedSettingsCompatibilityError = this._onDidChangeManagedSettingsCompatibilityError.event;
+	private readonly _onDidChangeManagedSettingsRefreshState = this._register(new Emitter<ManagedSettingsRefreshState>());
+	readonly onDidChangeManagedSettingsRefreshState = this._onDidChangeManagedSettingsRefreshState.event;
 
 	private readonly defaultAccountConfig: IDefaultAccountConfig;
 	private defaultAccountProvider: IDefaultAccountProvider | null = null;
@@ -173,11 +177,15 @@ export class DefaultAccountService extends Disposable implements IDefaultAccount
 
 		this.defaultAccountProvider = provider;
 		this._register(provider.onDidChangeManagedSettingsCompatibilityError(error => this._onDidChangeManagedSettingsCompatibilityError.fire(error)));
+		this._register(provider.onDidChangeManagedSettingsRefreshState(state => this._onDidChangeManagedSettingsRefreshState.fire(state)));
 		if (this.defaultAccountProvider.policyData) {
 			this._onDidChangePolicyData.fire(this.defaultAccountProvider.policyData);
 		}
 		if (this.defaultAccountProvider.managedSettingsCompatibilityError) {
 			this._onDidChangeManagedSettingsCompatibilityError.fire(this.defaultAccountProvider.managedSettingsCompatibilityError);
+		}
+		if (this.defaultAccountProvider.managedSettingsRefreshState !== 'inactive') {
+			this._onDidChangeManagedSettingsRefreshState.fire(this.defaultAccountProvider.managedSettingsRefreshState);
 		}
 		provider.refresh().then(account => {
 			this.defaultAccount = account;
@@ -296,6 +304,8 @@ export class DefaultAccountProvider extends Disposable implements IDefaultAccoun
 
 	private _managedSettingsCompatibilityError: IManagedSettingsCompatibilityError | null = null;
 	get managedSettingsCompatibilityError(): IManagedSettingsCompatibilityError | null { return this._managedSettingsCompatibilityError; }
+	private _managedSettingsRefreshState: ManagedSettingsRefreshState = 'inactive';
+	get managedSettingsRefreshState(): ManagedSettingsRefreshState { return this._managedSettingsRefreshState; }
 
 	private readonly _onDidChangeDefaultAccount = this._register(new Emitter<IDefaultAccount | null>());
 	readonly onDidChangeDefaultAccount = this._onDidChangeDefaultAccount.event;
@@ -308,6 +318,8 @@ export class DefaultAccountProvider extends Disposable implements IDefaultAccoun
 
 	private readonly _onDidChangeManagedSettingsCompatibilityError = this._register(new Emitter<IManagedSettingsCompatibilityError | null>());
 	readonly onDidChangeManagedSettingsCompatibilityError = this._onDidChangeManagedSettingsCompatibilityError.event;
+	private readonly _onDidChangeManagedSettingsRefreshState = this._register(new Emitter<ManagedSettingsRefreshState>());
+	readonly onDidChangeManagedSettingsRefreshState = this._onDidChangeManagedSettingsRefreshState.event;
 
 	private readonly accountStatusContext: IContextKey<string>;
 	private initialized = false;
@@ -315,6 +327,7 @@ export class DefaultAccountProvider extends Disposable implements IDefaultAccoun
 	private readonly updateThrottler = this._register(new ThrottledDelayer(100));
 	private readonly accountDataPollScheduler = this._register(new RunOnceScheduler(() => this.refetchDefaultAccount(), ACCOUNT_DATA_POLL_INTERVAL_MS));
 	private readonly managedSettingsFetchAttemptedAccounts = new Set<string>();
+	private managedSettingsFetchesInFlight = 0;
 
 	constructor(
 		private readonly defaultAccountConfig: IDefaultAccountConfig,
@@ -331,6 +344,8 @@ export class DefaultAccountProvider extends Disposable implements IDefaultAccoun
 		@IStorageService private readonly storageService: IStorageService,
 		@IHostService private readonly hostService: IHostService,
 		@ICommandService private readonly commandService: ICommandService,
+		@INativeManagedSettingsService private readonly nativeManagedSettingsService: INativeManagedSettingsService,
+		@IFileManagedSettingsService private readonly fileManagedSettingsService: IFileManagedSettingsService,
 	) {
 		super();
 		this.accountStatusContext = CONTEXT_DEFAULT_ACCOUNT_STATE.bindTo(contextKeyService);
@@ -338,6 +353,13 @@ export class DefaultAccountProvider extends Disposable implements IDefaultAccoun
 		this._policyData = cachedAccountData?.accountPolicyData ?? null;
 		this._copilotTokenInfo = cachedAccountData?.copilotTokenInfo ?? null;
 		this._managedSettingsCompatibilityError = cachedAccountData?.accountPolicyData.managedSettingsCompatibilityError ?? null;
+		if (shouldForceRemoteSettingsRefresh(
+			this.nativeManagedSettingsService.managedSettings,
+			cachedAccountData?.accountPolicyData.policyData.managedSettings,
+			this.fileManagedSettingsService.managedSettings
+		)) {
+			this._managedSettingsRefreshState = 'pending';
+		}
 		this.initPromise = this.init()
 			.finally(() => {
 				this.telemetryService.publicLog2<DefaultAccountStatusTelemetry, DefaultAccountStatusTelemetryClassification>('defaultaccount:status', { status: this.defaultAccount ? 'available' : 'unavailable', initial: true });
@@ -384,6 +406,7 @@ export class DefaultAccountProvider extends Disposable implements IDefaultAccoun
 		// account state drives the title bar and the welcome walkthrough.
 		if (isWeb && !this.environmentService.remoteAuthority && !this.environmentService.isSessionsWindow) {
 			this.logService.debug('[DefaultAccount] Running in web without remote, skipping initialization');
+			this.resolvePendingRefreshStateIfIdle();
 			return;
 		}
 
@@ -527,6 +550,10 @@ export class DefaultAccountProvider extends Disposable implements IDefaultAccoun
 		try {
 			const defaultAccount = await this.fetchDefaultAccount(options);
 			this.setDefaultAccount(defaultAccount);
+			// The startup gate optimistically starts as `pending` so AI features stay hidden until the
+			// forced managed-settings refresh resolves. When no fetch ran during this pass (no
+			// account, or chat disabled by entitlements) nothing will ever resolve it, so clear it.
+			this.resolvePendingRefreshStateIfIdle();
 			this.scheduleAccountDataPoll();
 		} catch (error) {
 			this.logService.error('[DefaultAccount] Error while updating default account', getErrorMessage(error));
@@ -591,6 +618,26 @@ export class DefaultAccountProvider extends Disposable implements IDefaultAccoun
 		}
 		this._managedSettingsCompatibilityError = error;
 		this._onDidChangeManagedSettingsCompatibilityError.fire(error);
+	}
+
+	private setManagedSettingsRefreshState(state: ManagedSettingsRefreshState): void {
+		if (this._managedSettingsRefreshState === state) {
+			return;
+		}
+		this._managedSettingsRefreshState = state;
+		this._onDidChangeManagedSettingsRefreshState.fire(state);
+	}
+
+	/**
+	 * Clears a `pending` refresh gate that no in-flight fetch can ever resolve, which happens when
+	 * initialization bails out early or when a refresh pass never reaches the managed-settings
+	 * endpoint (no account, or chat disabled by entitlements). Without this the gate would keep AI
+	 * features hidden forever.
+	 */
+	private resolvePendingRefreshStateIfIdle(): void {
+		if (this._managedSettingsRefreshState === 'pending' && this.managedSettingsFetchesInFlight === 0) {
+			this.setManagedSettingsRefreshState('inactive');
+		}
 	}
 
 	private setCopilotTokenInfo(copilotTokenInfo: ICopilotTokenInfo | null): void {
@@ -931,19 +978,47 @@ export class DefaultAccountProvider extends Disposable implements IDefaultAccoun
 			return { ...cachedManagedSettings, compatibilityError: this._managedSettingsCompatibilityError };
 		}
 
+		let nativeManagedSettings = this.nativeManagedSettingsService.managedSettings;
+		try {
+			nativeManagedSettings = await this.nativeManagedSettingsService.initialize();
+		} catch (error) {
+			this.logService.warn('[DefaultAccount] Failed to initialize native managed settings before resolving forceRemoteSettingsRefresh; using available values', getErrorMessage(error));
+		}
+		let fileManagedSettings = this.fileManagedSettingsService.managedSettings;
+		try {
+			fileManagedSettings = await this.fileManagedSettingsService.initialize();
+		} catch (error) {
+			this.logService.warn('[DefaultAccount] Failed to initialize file managed settings before resolving forceRemoteSettingsRefresh; using available values', getErrorMessage(error));
+		}
+		const forceRemoteSettingsRefresh = shouldForceRemoteSettingsRefresh(
+			nativeManagedSettings,
+			accountPolicyData?.policyData.managedSettings,
+			fileManagedSettings
+		);
+		this.setManagedSettingsRefreshState(forceRemoteSettingsRefresh ? 'pending' : 'inactive');
 		this.managedSettingsFetchAttemptedAccounts.add(accountId);
-		const result = await this.requestManagedSettings(sessions);
+		this.managedSettingsFetchesInFlight++;
+		let result: ManagedSettingsRequestResult;
+		try {
+			result = await this.requestManagedSettings(sessions);
+		} finally {
+			this.managedSettingsFetchesInFlight--;
+		}
 		const fetchedAt = Date.now();
 		switch (result.kind) {
 			case 'success':
+				this.setManagedSettingsRefreshState(forceRemoteSettingsRefresh ? 'satisfied' : 'inactive');
 				return { data: result.data, fetchedAt, compatibilityError: null };
 			case 'noSettings':
+				this.setManagedSettingsRefreshState(forceRemoteSettingsRefresh ? 'satisfied' : 'inactive');
 				return { data: { managedSettings: undefined }, fetchedAt, compatibilityError: null };
 			case 'updateRequired':
+				this.setManagedSettingsRefreshState(forceRemoteSettingsRefresh ? 'blocked' : 'inactive');
 				return { data: { managedSettings: undefined }, fetchedAt, compatibilityError: result.error };
 			case 'unavailable':
+				this.setManagedSettingsRefreshState(forceRemoteSettingsRefresh ? 'blocked' : 'inactive');
 				return {
-					data: this._managedSettingsCompatibilityError ? { managedSettings: undefined } : cachedManagedSettings?.data,
+					data: forceRemoteSettingsRefresh || this._managedSettingsCompatibilityError ? { managedSettings: undefined } : cachedManagedSettings?.data,
 					fetchedAt,
 					compatibilityError: this._managedSettingsCompatibilityError,
 				};

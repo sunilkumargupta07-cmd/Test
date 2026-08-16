@@ -41,6 +41,8 @@ class DefaultAccountProvider implements IDefaultAccountProvider {
 	readonly managedSettingsRawResponse: unknown = null;
 	readonly managedSettingsCompatibilityError = null;
 	readonly onDidChangeManagedSettingsCompatibilityError = Event.None;
+	readonly managedSettingsRefreshState = 'inactive' as const;
+	readonly onDidChangeManagedSettingsRefreshState = Event.None;
 
 	constructor(
 		readonly defaultAccount: IDefaultAccount,
@@ -611,6 +613,8 @@ suite('AccountPolicyService', () => {
 		readonly onDidChangeManagedSettings = this._onDidChangeManagedSettings.event;
 
 		constructor(public managedSettings: ManagedSettingsData = {}) { }
+
+		async initialize(): Promise<ManagedSettingsData> { return this.managedSettings; }
 	}
 
 	async function setupGate(opts: {

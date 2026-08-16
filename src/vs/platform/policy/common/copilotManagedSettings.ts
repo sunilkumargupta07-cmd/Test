@@ -144,12 +144,16 @@ export function managedSettingValue(key: string): (policyData: IPolicyData) => M
  * Resolves the startup refresh control with native MDM taking precedence over the cached server
  * response. A malformed native value is treated as absent, matching the managed-settings schema.
  */
-export function shouldForceRemoteSettingsRefresh(nativeMdm: ManagedSettingsData | undefined, server: ManagedSettingsData | undefined): boolean {
+export function shouldForceRemoteSettingsRefresh(nativeMdm: ManagedSettingsData | undefined, server: ManagedSettingsData | undefined, file?: ManagedSettingsData): boolean {
 	const nativeValue = nativeMdm?.[COPILOT_FORCE_REMOTE_SETTINGS_REFRESH_KEY];
 	if (typeof nativeValue === 'boolean') {
 		return nativeValue;
 	}
-	return server?.[COPILOT_FORCE_REMOTE_SETTINGS_REFRESH_KEY] === true;
+	const serverValue = server?.[COPILOT_FORCE_REMOTE_SETTINGS_REFRESH_KEY];
+	if (typeof serverValue === 'boolean') {
+		return serverValue;
+	}
+	return file?.[COPILOT_FORCE_REMOTE_SETTINGS_REFRESH_KEY] === true;
 }
 
 let managedModelValueCallback: ((policyData: IPolicyData) => ManagedSettingValue | undefined) | undefined;
@@ -638,6 +642,12 @@ export interface IFileManagedSettingsService {
 	readonly managedSettings: ManagedSettingsData;
 	readonly onDidChangeRawManagedSettings: Event<RawManagedSettingsData>;
 	readonly onDidChangeManagedSettings: Event<ManagedSettingsData>;
+	/**
+	 * Resolves once the initial `managed-settings.json` snapshot is available. Callers that make
+	 * decisions from file-delivered values at startup must await this, otherwise they can observe
+	 * an empty snapshot while the initial read (or its IPC round-trip) is still in flight.
+	 */
+	initialize(): Promise<ManagedSettingsData>;
 }
 
 export class NullFileManagedSettingsService implements IFileManagedSettingsService {
@@ -646,4 +656,6 @@ export class NullFileManagedSettingsService implements IFileManagedSettingsServi
 	readonly managedSettings: ManagedSettingsData = {};
 	readonly onDidChangeRawManagedSettings = Event.None;
 	readonly onDidChangeManagedSettings = Event.None;
+
+	async initialize(): Promise<ManagedSettingsData> { return this.managedSettings; }
 }
